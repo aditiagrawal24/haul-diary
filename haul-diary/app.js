@@ -782,6 +782,8 @@ async function fetchAll(uid) {
   const [pr, gr, mm, us] = await Promise.all([q('profiles'), q('groups'), q('members'), sb.from('user_state').select('data').maybeSingle()]);
   const profiles = pr.data || [], group = (gr.data || [])[0] || null;
   const out = { profiles, group, members: mm.data || [], state: (us.data && us.data.data) || {}, items: [], posts: [], expenses: [] };
+  const bad = [pr, gr, mm, us].map((x) => x.error).find(Boolean);
+  if (bad) { out.err = bad.message; console.error(bad); }
   if (!group) return out;
   const nameOf = (id) => ((profiles.find((p) => p.id === id) || {}).name || '');
   const [it, po, ex] = await Promise.all([q('items').order('created_at'), q('posts').order('created_at', { ascending: false }).limit(200), q('expenses').order('created_at', { ascending: false })]);
@@ -864,10 +866,12 @@ function Signed({ user }) {
   const [composer, setComposer] = useState(null);
   const [msg, setMsg] = useState('');
   const timer = useRef(null), saveT = useRef(null), ready = useRef(false);
-  const toast = (t) => { setMsg(t); clearTimeout(timer.current); timer.current = setTimeout(() => setMsg(''), 2600); };
+  const toast = (t) => { setMsg(t); clearTimeout(timer.current); timer.current = setTimeout(() => setMsg(''), 7000); };
   const set = (fn) => setPst((prev) => ({ ...prev, ...fn(prev) }));
   const load = async () => {
     let r = await fetchAll(uid);
+    if (r.err) toast('Read error: ' + r.err);
+    else if (!r.group && !localStorage.getItem('hd-invite')) toast('Signed in as ' + (user.email || '') + ' - no group found for this account');
     const code = localStorage.getItem('hd-invite');
     if (!r.group && code) {
       localStorage.removeItem('hd-invite');
@@ -876,6 +880,7 @@ function Signed({ user }) {
     }
     setD(r);
     if (!ready.current) { setPst({ ...DEFAULTS, ...r.state }); ready.current = true; }
+    return r;
   };
   useEffect(() => {
     load();
@@ -892,7 +897,7 @@ function Signed({ user }) {
   const profile = (d && d.profiles.find((p) => p.id === uid)) || { name: '', gender: localStorage.getItem('hd-gender') || 'girl' };
   useEffect(() => { document.documentElement.dataset.gender = profile.gender; localStorage.setItem('hd-gender', profile.gender); }, [profile.gender]);
 
-  const fail = (e) => { toast(e.message || 'Something went wrong'); return false; };
+  const fail = (e) => { console.error(e); toast(e.message || 'Something went wrong'); return false; };
   const run = async (p) => { const r = await p; if (r.error) return fail(r.error); await load(); return true; };
   const api = {
     addItem: (it) => run(sb.from('items').insert({ ...it, owner: uid, group_id: d.group.id })),
@@ -911,17 +916,26 @@ function Signed({ user }) {
     },
     saveProfile: (patch) => run(sb.from('profiles').update(patch).eq('id', uid)),
     createGroup: async (name) => {
-      const r = await sb.rpc('create_group', { p_name: name });
-      if (r.error) return fail(r.error);
-      await sb.from('items').insert(SEED_ITEMS.map(({ id, ...x }) => ({ ...x, pal: 0, owner: uid, group_id: r.data.id, shared: false })));
-      await load(); return true;
+      try {
+        toast('Creating...');
+        const r = await sb.rpc('create_group', { p_name: name });
+        if (r.error) return fail(r.error);
+        const g = Array.isArray(r.data) ? r.data[0] : r.data;
+        if (!g || !g.id) return fail({ message: 'Group made, but no id came back.' });
+        const s = await sb.from('items').insert(SEED_ITEMS.map(({ id, ...x }) => ({ ...x, pal: 0, owner: uid, group_id: g.id, shared: false })));
+        if (s.error) console.error(s.error);
+        const after = await load();
+        if (!after.group) return fail({ message: 'Group made but cannot be read. Re-run supabase.sql.' });
+        toast('Group ready!');
+        return true;
+      } catch (e) { return fail(e); }
     },
     joinGroup: async (code) => { const r = await sb.rpc('join_group', { p_code: code }); if (r.error) return fail(r.error); await load(); return true; },
     signOut: () => sb.auth.signOut(),
   };
 
   if (!d) return html`<div class="auth wrap"><div class="empty">Loading…</div></div>`;
-  if (!d.group) return html`<${NoGroup} api=${api} toast=${toast} />`;
+  if (!d.group) return html`<div><${NoGroup} api=${api} toast=${toast} />${msg && html`<div class="toast" role="status">${msg}</div>`}</div>`;
   const crew = d.members.map((m) => ({ ...m, profile: d.profiles.find((p) => p.id === m.user_id) }));
   const ctx = { st: { ...pst, items: d.items, posts: d.posts, expenses: d.expenses }, set, api, toast, uid, profile, group: d.group, crew, openComposer: (o) => setComposer(o || {}) };
   const Page = { closet: ClosetPage, trip: TripPage, plan: PlanPage, stays: StaysPage, budget: BudgetPage, posts: PostsPage, people: CrewPage }[route];
